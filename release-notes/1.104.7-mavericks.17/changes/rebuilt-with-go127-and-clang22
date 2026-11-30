@@ -1,0 +1,1 @@
+Tailscale installs and runs exactly as before; this release only rebuilds it with go127-cross 1.27.4-mavericks.30 and clang22 22.1.8-mavericks.35.

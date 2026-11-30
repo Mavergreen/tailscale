@@ -70,3 +70,7 @@ requires a status check that a fresh bot commit cannot have**, so the old commit
 was rejected outright (`GH006: Required status check "Cross-build + compat gate (macos-26)" is
 expected`; that macOS job is gone, and `required (release)` is now the required check) and cut no release at all. Both paths publish inline, with the tag minted by
 `action-gh-release` at the built commit.
+
+## Versioning
+
+- port

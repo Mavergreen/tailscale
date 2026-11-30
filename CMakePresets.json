@@ -5,7 +5,8 @@
   "configurePresets": [
     {
       "name": "native",
-      "inherits": "mavericks-native",
+      "inherits": "mavericks-x86_64",
+      "binaryDir": "$env{MAVERICKS_BUILD_ROOT}/${sourceDirName}-native",
       "displayName": "native — build on Mavericks 10.9 (Mavergreen golang .pkg)",
       "cacheVariables": {
         "MAVERICKS_TAILSCALE_EXPECTED_MODE": "native",
@@ -14,7 +15,8 @@
     },
     {
       "name": "cross",
-      "inherits": "mavericks-cross",
+      "inherits": "mavericks-x86_64",
+      "binaryDir": "$env{MAVERICKS_BUILD_ROOT}/${sourceDirName}-cross",
       "displayName": "cross — build for Mavericks 10.9 on a modern host (Mavergreen golang cross)",
       "cacheVariables": {
         "MAVERICKS_TAILSCALE_EXPECTED_MODE": "cross",
