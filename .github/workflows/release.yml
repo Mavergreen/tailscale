@@ -4,8 +4,7 @@ name: release
 # Linux with go127-cross, build the Sparkle updater there with clang22, assemble the standalone archive
 # and the .pkg derived from it through shipyard's stevedore seams, and run them on a real 10.9 guest.
 # Every push to main and every PR builds and gates all of it; publishing happens only from three entry
-# points, and this workflow is the ONLY place a version is decided:
-#   - a <version>-mavericks.<rev> tag pushed by hand, or
+# points, and this workflow's version-check job is the ONLY place a version is decided:
 #   - workflow_dispatch upstream_release=true: a NEW upstream, <pinned upstream>-mavericks.1,
 #     forward-only. Dispatched by release-on-bump.yml when the tailscale source pin moves.
 #   - workflow_dispatch local_release=true: a same-upstream -mavericks.(N+1) REPACKAGE. Dispatched by
@@ -20,7 +19,6 @@ name: release
 on:
   push:
     branches: [main]
-    tags: ['*-mavericks.*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -37,7 +35,7 @@ permissions:
   contents: read
 
 # Only a pull_request supersedes -- keyed per ref, so a force-push replaces its own predecessor.
-# Everything else (a branch push, a *-mavericks.* tag, a workflow_dispatch) is keyed per RUN and is
+# Everything else (a branch push or a workflow_dispatch) is keyed per RUN and is
 # therefore alone in its group: never queued, never evicted, never cancelled.
 #
 # cancel-in-progress:false was never the protection it looked like: it protects the RUNNING job and
@@ -45,7 +43,7 @@ permissions:
 # the old shared group discarded runs silently. golang lost one on 2026-09-09, 13 seconds after the
 # run that evicted it.
 #
-# This repo publishes only from a tag or a dispatch, but keeps the family's one shape: most of the
+# This repo publishes only from a dispatch, but keeps the family's one shape: most of the
 # family's product repos auto-cut on a push to main, and a rule that holds only in some of them is a
 # rule nobody can apply from memory.
 concurrency:
@@ -55,16 +53,53 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  version-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ver.outputs.full }}
+      publish: ${{ steps.ver.outputs.release }}
+      mode: ${{ steps.ver.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - id: ver
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          LOCAL_RELEASE: ${{ inputs.local_release }}
+          UPSTREAM_RELEASE: ${{ inputs.upstream_release }}
+        run: |
+          set -eu
+          mode="$(sh "$SHIPYARD_SCRIPTS/release-mode.sh")"
+          full="$(sh "$SHIPYARD_SCRIPTS/release-version.sh" --product tailscale --mode "$mode")"
+          minted=no; git rev-parse -q --verify "refs/tags/$full" >/dev/null && minted=yes
+          rel=no
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$mode" = local ]; then
+              rel=yes
+            elif [ "$UPSTREAM_RELEASE" = true ] && [ "$minted" = no ]; then
+              prev="$(sh "$SHIPYARD_SCRIPTS/release-version.sh" --product tailscale --mode "$mode" --previous)"
+              up="${full%-mavericks.*}"; shipped="${prev%-mavericks.*}"
+              if [ -z "$prev" ] || { [ "$up" != "$shipped" ] && [ "$(printf '%s\n%s\n' "$shipped" "$up" | sort -V | tail -1)" = "$up" ]; }; then
+                rel=yes
+              else
+                echo "pin upstream $up is not ahead of shipped $shipped -- no release (build + gate only)."
+              fi
+            fi
+          fi
+          sh "$SHIPYARD_SCRIPTS/check-release-version.sh" --product tailscale --version "$full" --sha "$GITHUB_SHA" \
+            --mode "$mode" --publishing "$rel"
+          { echo "full=$full"; echo "release=$rel"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
+          echo "version=$full publish=$rel mode=$mode"
+
   build:
+    needs: version-check
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
-      publish: ${{ steps.ver.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0   # a local_release repackage counts existing <upstream>-mavericks.* tags
           persist-credentials: false
 
       - name: Read the toolchain pins
@@ -81,6 +116,9 @@ jobs:
         with:
           products: clang22@${{ steps.pins.outputs.clang22 }} go127-cross@${{ steps.pins.outputs.golang }}
 
+      - name: Pin the version version-check resolved
+        run: printf '%s\n' "${{ needs.version-check.outputs.version }}" > VERSION
+
       - name: Record the pre-build tree
         run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh" --record
 
@@ -89,75 +127,6 @@ jobs:
       # silently mean no repackage and thinner notes. Fail here instead.
       - name: Guard the ingredient pin declaration
         run: sh "$SHIPYARD_SCRIPTS/check-ingredient-pins.sh"
-
-      # Decides two things: what VER is, and whether this run publishes. release-notes.sh (in the
-      # package job) works out new-upstream vs. repackage vs. packaging-only itself, from the tags
-      # and the ingredient pins, so this step does not track a release "kind".
-      #
-      # THE SHIPPED STATE LIVES IN TAGS. Nothing here is committed back, so the version is derived,
-      # never read from a committed file. Two derivations, both shared:
-      #   build/derive-upstream-version.sh -> UPSTREAM_VERSION, from the pin's own VERSION.txt
-      #   resolve-version.sh               -> <upstream>-mavericks.N, from that plus the shipped tags,
-      #                                       written to VERSION as a build product so this job's cmake
-      #                                       configure and the package job embed the same string.
-      #   - a *-mavericks.* tag: VER = the tag; publish=true. Committed notes required.
-      #   - workflow_dispatch(upstream_release=true): a NEW upstream -- VER = <pinned>-mavericks.1
-      #     (auto mode gives N=1 because that upstream has no tags yet), forward-only against the
-      #     newest shipped tag; publish=true. Dispatched by release-on-bump.yml.
-      #   - workflow_dispatch(local_release=true): a REPACKAGE -- VER = <upstream>-mavericks.(N+1);
-      #     publish=true. Dispatched by repackage-on-ingredient-bump.yml.
-      #   - anything else (a push, a PR, a plain dispatch): the shipped N; publish=false.
-      - name: Decide version + whether this run publishes
-        id: ver
-        env:
-          UPSTREAM_RELEASE: ${{ inputs.upstream_release }}
-          LOCAL_RELEASE: ${{ inputs.local_release }}
-        run: |
-          UP="$(sh build/derive-upstream-version.sh)"
-
-          # Newest upstream among the shipped tags -- the forward-only comparison point. Read from
-          # tags, not from a file: a pin edit pointing at an older tag must be a no-op, not an
-          # auto-published downgrade.
-          SHIPPED_UP=""
-          for t in $(git tag --list '*-mavericks.*'); do
-            u="${t%%-mavericks.*}"
-            if [ -z "$SHIPPED_UP" ]; then
-              SHIPPED_UP="$u"
-            else
-              newest=$(printf '%s\n%s\n' "$SHIPPED_UP" "$u" | sort -V | tail -1)
-              [ "$newest" = "$u" ] && SHIPPED_UP="$u"
-            fi
-          done
-          echo "pin upstream: $UP    newest shipped upstream: ${SHIPPED_UP:-<none>}"
-
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            VER="${GITHUB_REF_NAME}"
-            if [ -z "$(ls "release-notes/$VER/changes" 2>/dev/null)" ]; then
-              echo "::error::release-notes/$VER/changes/ holds no change sentence"; exit 1; fi
-            PUBLISH=true
-            printf '%s\n' "$VER" > VERSION
-          elif [ "${GITHUB_EVENT_NAME}" = workflow_dispatch ] && [ "$UPSTREAM_RELEASE" = true ]; then
-            ahead=yes
-            if [ -n "$SHIPPED_UP" ]; then
-              newest=$(printf '%s\n%s\n' "$SHIPPED_UP" "$UP" | sort -V | tail -1)
-              { [ "$UP" = "$SHIPPED_UP" ] || [ "$newest" != "$UP" ]; } && ahead=no
-            fi
-            if [ "$ahead" = no ]; then
-              echo "pin upstream $UP is not ahead of shipped $SHIPPED_UP -- no release (build + gate only)."
-              VER="$(sh "$SHIPYARD_SCRIPTS/resolve-version.sh")"; PUBLISH=false
-            else
-              VER="$(sh "$SHIPYARD_SCRIPTS/resolve-version.sh")"; PUBLISH=true
-            fi
-          elif [ "${GITHUB_EVENT_NAME}" = workflow_dispatch ] && [ "$LOCAL_RELEASE" = true ]; then
-            VER="$(sh "$SHIPYARD_SCRIPTS/resolve-version.sh" local)"
-            PUBLISH=true
-          else
-            VER="$(sh "$SHIPYARD_SCRIPTS/resolve-version.sh")"
-            PUBLISH=false
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
-          echo "version=$VER publish=$PUBLISH"
 
       - name: Cross-build the three Go binaries for 10.9 with the Linux-hosted go127-cross
         run: |
@@ -188,12 +157,12 @@ jobs:
           path: ${{ runner.temp }}/gobin.tar
 
   package:
-    needs: [build]
+    needs: [version-check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      VER: ${{ needs.build.outputs.version }}
-      PUBLISH: ${{ needs.build.outputs.publish }}
+      VER: ${{ needs.version-check.outputs.version }}
+      PUBLISH: ${{ needs.version-check.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -271,14 +240,14 @@ jobs:
         run: sh "$SHIPYARD_SCRIPTS/check-standalone-archive.sh" "$BUILD/dist/tailscale-$VER-macos-x86_64.tar.gz"
 
       - name: Unsigned stand-in feeds (never published)
-        if: env.PUBLISH != 'true'
+        if: env.PUBLISH != 'yes'
         run: sh "$SHIPYARD_SCRIPTS/stand-in-feeds.sh" "$BUILD/dist" "$VER"
 
       # Sign the .pkg + render the signed appcast (auto-fetches the prebuilt ed25519-sign). The
       # enclosure points at the versioned release asset; the client /latest/ feed resolves to this
       # full release immediately, so Sparkle clients pick it up right away.
       - name: EdDSA-sign the .pkg + write tailscale.xml
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'yes'
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}   # sign_and_appcast.sh fetches ed25519-sign via `gh`
@@ -303,7 +272,7 @@ jobs:
       # Behavior gate: a client on the previous release must actually SEE this as an upgrade -- a
       # numeric sparkle:version that orders strictly after the last published one.
       - name: The feed is an upgrade on its line
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh "$SHIPYARD_SCRIPTS/assert_appcast_upgradeable.sh" --appcast "$BUILD/dist/tailscale.xml" --version "$VER"
@@ -327,7 +296,7 @@ jobs:
   #       it skips this, and since a skipped job passes the required gate, a fork's PR is merged by a
   #       maintainer who has run it.
   on-target:
-    needs: [build, package]
+    needs: [version-check, build, package]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -335,7 +304,7 @@ jobs:
       contents: read
       packages: write   # mavericks-vm's shared image cache
     env:
-      VER: ${{ needs.build.outputs.version }}
+      VER: ${{ needs.version-check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -377,10 +346,9 @@ jobs:
   # Before anything is published: no log of this run, and no file about to be released, carries a
   # piece of the signing key. shipyard's publish-release.yml looks for this job's record on any signed
   # release; it cannot run the scan itself (reading job logs needs actions: read).
-  # needs build too, only so the `if:` below can read its outputs.
   scan:
-    if: always() && (needs.build.outputs.publish == 'true')   # a build that fails after signing left logs too; scan them
-    needs: [build, package]
+    if: always() && (needs.version-check.outputs.publish == 'yes')   # a build that fails after signing left logs too; scan them
+    needs: [version-check, build, package]
     permissions:
       actions: read     # this run's job logs
       contents: read
@@ -396,29 +364,31 @@ jobs:
   # target_commitish, which a dispatch-cut repackage needs since a GITHUB_TOKEN-pushed tag triggers
   # nothing.
   publish:
-    if: needs.build.outputs.publish == 'true'
-    needs: [build, package, on-target, scan]
+    if: needs.version-check.outputs.publish == 'yes'
+    needs: [version-check, build, package, on-target, scan]
     permissions:
       contents: write
     uses: Mavergreen/shipyard/.github/workflows/publish-release.yml@v1
     with:
-      version: ${{ needs.build.outputs.version }}
+      version: ${{ needs.version-check.outputs.version }}
+      product: tailscale
+      release-mode: ${{ needs.version-check.outputs.mode }}
       artifact: tailscale-pkg
 
   retry:
-    needs: [build, publish]
+    needs: [version-check, publish]
     if: always() && needs.publish.result == 'failure'
     permissions:
       contents: read
       actions: write
     uses: Mavergreen/shipyard/.github/workflows/retry-release.yml@v1
     with:
-      version: ${{ needs.build.outputs.version }}
+      version: ${{ needs.version-check.outputs.version }}
 
   required:
     name: required (release)
     if: always()
-    needs: [build, package, on-target, scan, publish, retry]
+    needs: [version-check, build, package, on-target, scan, publish, retry]
     runs-on: ubuntu-latest
     steps:
       - uses: Mavergreen/shipyard/.github/actions/required-gate@v1
