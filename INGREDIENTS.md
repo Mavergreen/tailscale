@@ -74,3 +74,7 @@ expected`; that macOS job is gone, and `required (release)` is now the required 
 ## Versioning
 
 - port
+
+## Trust
+
+- trust: deviates: trust behaviour untested in this product; awaits the shipyard harness (shipyard QUEUE 219 part 3)
