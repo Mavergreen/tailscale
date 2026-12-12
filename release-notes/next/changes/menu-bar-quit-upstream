@@ -1,0 +1,1 @@
+The menu-bar app still quits when launchd stops it at logout, now by Tailscale's own code rather than a Mavergreen patch.

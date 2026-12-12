@@ -1,8 +1,7 @@
-Menu-bar icon only (no "tailscale" text) on macOS; quit cleanly on SIGTERM (so a
-launchd stop/logout/unload does not leave the menu-bar process running); make the
-systray "Connect" action start interactive login on a logged-out node so the login
-URL opens in the system browser (as "tailscale up" would); and add a macOS "Check
-for updates" item that hands off to the bundled Mavergreen Sparkle updater.
+Menu-bar icon only (no "tailscale" text) on macOS; make the systray "Connect"
+action start interactive login on a logged-out node so the login URL opens in the
+system browser (as "tailscale up" would); and add a macOS "Check for updates" item
+that hands off to the bundled Mavergreen Sparkle updater.
 
 --- client/systray/systray.go.orig
 +++ client/systray/systray.go
@@ -14,22 +13,7 @@ for updates" item that hands off to the bundled Mavergreen Sparkle updater.
  	"os/signal"
  	"runtime"
  	"slices"
-@@ -63,7 +64,13 @@
- 		signal.Notify(interrupt, syscall.SIGINT, syscall.SIGTERM)
- 		select {
- 		case <-interrupt:
--			menu.onExit()
-+			// launchd stops a LaunchAgent with SIGTERM (logout, `launchctl
-+			// unload`/`bootout`, a KeepAlive restart) and SIGKILLs only after a
-+			// timeout. onExit() alone just cleans up -- it never unwinds the
-+			// menu-bar app's run loop, so the process (and its icon) lingered.
-+			// Quit() is the same teardown the menu's Quit item uses, and it
-+			// invokes onExit via the library's exit callback.
-+			systray.Quit()
- 		case <-menu.bgCtx.Done():
- 		}
- 	}()
-@@ -73,7 +80,11 @@
+@@ -74,7 +75,11 @@
  	// set initial title, which is used by the systray package as the ID of the StatusNotifierItem.
  	// This value will get overwritten later as the client status changes.
  	// This must be called before systray.Run.
@@ -42,7 +26,7 @@ for updates" item that hands off to the bundled Mavergreen Sparkle updater.
  
  	systray.Run(menu.onReady, menu.onExit)
  }
-@@ -96,13 +107,14 @@
+@@ -97,13 +102,14 @@
  	bgCancel context.CancelFunc
  
  	// Top-level menu items
@@ -64,7 +48,7 @@ for updates" item that hands off to the bundled Mavergreen Sparkle updater.
  
  	rebuildCh  chan struct{} // triggers a menu rebuild
  	accountsCh chan ipn.ProfileID
-@@ -348,6 +360,26 @@
+@@ -349,6 +355,26 @@
  	})
  	menu.rebuildMenu.Enable()
  
@@ -91,7 +75,7 @@ for updates" item that hands off to the bundled Mavergreen Sparkle updater.
  	menu.quit = systray.AddMenuItem("Quit", "Quit the app")
  	menu.quit.Enable()
  
-@@ -453,6 +485,17 @@
+@@ -454,6 +480,17 @@
  			if err != nil {
  				log.Printf("error connecting: %v", err)
  			}
