@@ -1,3 +1,3 @@
 REPO=https://github.com/tailscale/tailscale.git
-REF=v1.106.7
-DIGEST=d2641f8fb86254fe12d145ff57e6846603ef0257
+REF=v1.106.8
+DIGEST=0b1472be1ee128b85c6214f3076941d7ac5f877e
